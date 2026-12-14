@@ -59,7 +59,7 @@ import { audioUsage, nativeAudioRequest, readsNativeAudio } from './audio.ts';
 import { completeAssistantMessage } from './checkpoint.ts';
 import { appResult, modelContext } from './context.ts';
 import { anthropicCache, cachePrefixes, openAiCache } from './prompt-cache.ts';
-import { ModelServiceError, modelServiceError } from '../model-error.ts';
+import { ModelServiceError, modelErrorText, modelServiceError } from '../model-error.ts';
 import {
   antLingModel,
   nativeAudioModel,
@@ -249,12 +249,61 @@ const tokenSchema = z.object({
   scope: z.string().max(2000),
 });
 
+const tokenIdentifier = z
+  .string()
+  .regex(/^[a-z0-9_.-]{1,64}$/i)
+  .optional()
+  .catch(undefined);
+const tokenText = z.string().trim().min(1).max(500).optional().catch(undefined);
+const tokenRequestId = z
+  .string()
+  .regex(/^[A-Za-z0-9_.:-]{1,128}$/)
+  .optional()
+  .catch(undefined);
+
+function tokenErrorDetails(payload: unknown, secrets: string[]) {
+  const object =
+    payload && typeof payload === 'object' && !Array.isArray(payload)
+      ? (payload as Record<string, unknown>)
+      : {};
+  const nested =
+    object.error && typeof object.error === 'object' && !Array.isArray(object.error)
+      ? (object.error as Record<string, unknown>)
+      : object.detail && typeof object.detail === 'object' && !Array.isArray(object.detail)
+        ? (object.detail as Record<string, unknown>)
+        : undefined;
+  const code =
+    tokenIdentifier.parse(object.error) ??
+    tokenIdentifier.parse(nested?.code) ??
+    tokenIdentifier.parse(object.error_code);
+  const reason =
+    tokenIdentifier.parse(object.error_reason) ??
+    tokenIdentifier.parse(nested?.type) ??
+    tokenIdentifier.parse(object.subcode);
+  const rawDescription =
+    tokenText.parse(object.error_description) ??
+    tokenText.parse(nested?.message) ??
+    tokenText.parse(object.detail) ??
+    tokenText.parse(object.message);
+  const description = rawDescription
+    ? modelErrorText(rawDescription, secrets).slice(0, 500)
+    : undefined;
+  return { code, reason, description };
+}
+
 class TokenRejected extends Error {
   constructor(
     readonly statusCode: number,
     readonly code?: string,
+    readonly reason?: string,
+    readonly description?: string,
+    readonly requestId?: string,
   ) {
-    super('The ChatGPT token request was rejected.');
+    super(
+      description
+        ? `The ChatGPT token request was rejected (HTTP ${statusCode}): ${description}`
+        : `The ChatGPT token request was rejected (HTTP ${statusCode}).`,
+    );
   }
 }
 
@@ -387,10 +436,15 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
       signal,
     });
     if (!response.ok) {
-      const code = z
-        .object({ error: z.string().regex(/^[a-z_]{1,64}$/) })
-        .safeParse(await response.json().catch(() => undefined)).data?.error;
-      throw new TokenRejected(response.status, code);
+      const secrets = [body.code, body.code_verifier, body.refresh_token].filter(
+        (value): value is string => Boolean(value),
+      );
+      const { code, reason, description } = tokenErrorDetails(
+        await response.json().catch(() => undefined),
+        secrets,
+      );
+      const requestId = tokenRequestId.parse(response.headers.get('x-request-id'));
+      throw new TokenRejected(response.status, code, reason, description, requestId);
     }
     const token = tokenSchema.parse(await response.json());
     if (!token.scope.split(/\s+/).includes(planScope))
@@ -672,21 +726,36 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
       if (signal.aborted) throw canceled();
       const saved = chatgptCredentialSchema.safeParse(previous).data;
       const state = random();
-      const nonce = random();
-      const verifier = random();
+      let activeState = state;
+      let activeNonce = random();
+      let activeVerifier = random();
+      let attempt = 0;
+      let retainedClientId: string | undefined;
       let settled = false;
       let claimed = false;
-      let grant!: (value: { code: string; clientId: string }) => void;
-      let refuse!: (error: Error) => void;
-      const granted = new Promise<{ code: string; clientId: string }>((resolve, reject) => {
-        grant = resolve;
-        refuse = reject;
-      });
-      granted.catch(() => {});
-      const abort = () => refuse(canceled());
+      type Grant = { code: string; clientId: string; redirect?: (url: string) => void };
+      let pendingGrant:
+        { resolve: (value: Grant) => void; reject: (error: Error) => void } | undefined;
+      const nextGrant = () => {
+        const promise = new Promise<Grant>((resolve, reject) => {
+          if (signal.aborted) {
+            reject(canceled());
+            return;
+          }
+          pendingGrant = { resolve, reject };
+        });
+        promise.catch(() => {});
+        return promise;
+      };
+      let granted = nextGrant();
+      const abort = () => {
+        const target = pendingGrant;
+        pendingGrant = undefined;
+        target?.reject(canceled());
+      };
       signal.addEventListener('abort', abort, { once: true });
       const expected = new URL('http://127.0.0.1:1455/auth/callback');
-      const complete = (callback: URL) => {
+      const completeAttempt = (callback: URL, redirect?: (url: string) => void) => {
         if (settled || claimed || signal.aborted)
           throw refused('This sign-in request has expired. Start a new connection.', 'expired');
         if (
@@ -696,7 +765,7 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
           callback.password ||
           callback.hash ||
           callback.searchParams.getAll('state').length !== 1 ||
-          callback.searchParams.get('state') !== state
+          callback.searchParams.get('state') !== activeState
         )
           throw refused('This sign-in callback is invalid or was declined.', 'callback_mismatch');
         if (callback.searchParams.has('error')) {
@@ -706,16 +775,25 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
             callback.searchParams.has('code')
           )
             throw refused('This sign-in callback is invalid.', 'invalid_callback');
-          const declined = canceled('declined');
+          const callbackError = tokenIdentifier.parse(callback.searchParams.get('error'));
+          const failure =
+            !callbackError || callbackError === 'access_denied'
+              ? canceled('declined')
+              : new ModelAuthError(`ChatGPT sign-in was rejected (${callbackError}).`, false, {
+                  cause: { reason: 'callback_error', code: callbackError },
+                });
           claimed = true;
-          refuse(declined);
-          throw declined;
+          const target = pendingGrant;
+          pendingGrant = undefined;
+          target?.reject(failure);
+          throw failure;
         }
         const codes = callback.searchParams.getAll('code');
         const issued = callback.searchParams.getAll('client_id');
-        const clientId = saved
-          ? issued.length === 0 || (issued.length === 1 && issued[0] === saved.clientId)
-            ? saved.clientId
+        const knownClientId = saved?.clientId ?? retainedClientId;
+        const clientId = knownClientId
+          ? issued.length === 0 || (issued.length === 1 && issued[0] === knownClientId)
+            ? knownClientId
             : undefined
           : issued.length === 1 && issued[0] && issued[0] !== registration
             ? issued[0]
@@ -723,8 +801,11 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
         if (codes.length !== 1 || !codes[0] || !clientId)
           throw refused('This sign-in callback is invalid.', 'invalid_callback');
         claimed = true;
-        grant({ code: codes[0], clientId });
+        const target = pendingGrant;
+        pendingGrant = undefined;
+        target?.resolve({ code: codes[0], clientId, redirect });
       };
+      const complete = (callback: URL) => completeAttempt(callback);
       let exchange!: Promise<ModelCredential>;
       const server = createServer((request, response) => {
         const send = (status: number) => {
@@ -738,11 +819,36 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
             send(404);
             return;
           }
-          complete(callback);
+          let redirected = false;
+          let settleResponse!: (outcome: { status: number } | { redirect: string }) => void;
+          const turn = new Promise<{ status: number } | { redirect: string }>((resolve) => {
+            settleResponse = resolve;
+          });
+          completeAttempt(callback, (location) => {
+            redirected = true;
+            settleResponse({ redirect: location });
+          });
           void exchange.then(
-            () => send(200),
-            () => send(400),
+            () => {
+              if (!redirected) settleResponse({ status: 200 });
+            },
+            () => {
+              if (!redirected) settleResponse({ status: 400 });
+            },
           );
+          void turn.then((outcome) => {
+            if ('redirect' in outcome) {
+              response.writeHead(302, {
+                Location: outcome.redirect,
+                'Cache-Control': 'no-store',
+                'Referrer-Policy': 'no-referrer',
+                Connection: 'close',
+              });
+              response.end();
+            } else {
+              send(outcome.status);
+            }
+          });
         } catch (error) {
           if (!claimed)
             logFailure('model_sign_in_failed', Object(error).cause, {
@@ -785,68 +891,120 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
         });
       }
       expected.port = String((server.address() as AddressInfo).port);
-      const url = new URL(`${issuer}/api/accounts/authorize`);
-      url.search = new URLSearchParams({
-        client_id: saved?.clientId ?? registration,
-        ...(saved
-          ? { id_token_hint: saved.idToken, ...(saved.email ? { login_hint: saved.email } : {}) }
-          : { agent_name_hint: 'Nod' }),
-        ext_agent_host_id: `urn:uuid:${hostId}`,
-        response_type: 'code',
-        redirect_uri: expected.href,
-        scope: `openid profile email offline_access resource.invoke ${planScope}`,
-        resource,
-        state,
-        nonce,
-        code_challenge: createHash('sha256').update(verifier).digest('base64url'),
-        code_challenge_method: 'S256',
-      }).toString();
+      const authorizeUrl = (params: {
+        clientId?: string;
+        state: string;
+        nonce: string;
+        verifier: string;
+      }) => {
+        const target = new URL(`${issuer}/api/accounts/authorize`);
+        target.search = new URLSearchParams({
+          client_id: params.clientId ?? registration,
+          ...(saved
+            ? { id_token_hint: saved.idToken, ...(saved.email ? { login_hint: saved.email } : {}) }
+            : params.clientId
+              ? {}
+              : { agent_name_hint: 'Nod' }),
+          ext_agent_host_id: `urn:uuid:${hostId}`,
+          response_type: 'code',
+          redirect_uri: expected.href,
+          scope: `openid profile email offline_access resource.invoke ${planScope}`,
+          resource,
+          state: params.state,
+          nonce: params.nonce,
+          code_challenge: createHash('sha256').update(params.verifier).digest('base64url'),
+          code_challenge_method: 'S256',
+        }).toString();
+        return target.toString();
+      };
+      const url = authorizeUrl({
+        clientId: saved?.clientId,
+        state: activeState,
+        nonce: activeNonce,
+        verifier: activeVerifier,
+      });
       exchange = (async (): Promise<ModelCredential> => {
         try {
-          const { code, clientId } = await granted;
-          const token = await tokens(
-            {
-              grant_type: 'authorization_code',
-              client_id: clientId,
-              code,
-              code_verifier: verifier,
-              redirect_uri: expected.href,
-            },
-            signal,
-          );
-          if (!token.id_token) throw new Error('Missing ID token.');
-          const { payload } = await jwtVerify(token.id_token, keys, {
-            issuer,
-            audience: clientId,
-            algorithms: ['RS256'],
-            requiredClaims: ['sub', 'exp'],
-          });
-          if (payload.nonce !== nonce || typeof payload.sub !== 'string' || !payload.sub)
-            throw new Error('Invalid ID token.');
-          if (saved && payload.sub !== saved.accountId)
-            throw new ModelAuthError(
-              'That’s a different ChatGPT account. Add it as a new connection instead.',
-            );
-          return {
-            type: 'oauth',
-            access: token.access_token,
-            refresh: token.refresh_token,
-            expires: Date.now() + token.expires_in * 1000,
-            accountId: payload.sub,
-            clientId,
-            idToken: token.id_token,
-            email: emailSchema.parse(payload.email),
-          };
+          while (true) {
+            const { code, clientId, redirect } = await granted;
+            try {
+              const token = await tokens(
+                {
+                  grant_type: 'authorization_code',
+                  client_id: clientId,
+                  code,
+                  code_verifier: activeVerifier,
+                  redirect_uri: expected.href,
+                },
+                signal,
+              );
+              if (!token.id_token) throw new Error('Missing ID token.');
+              const { payload } = await jwtVerify(token.id_token, keys, {
+                issuer,
+                audience: clientId,
+                algorithms: ['RS256'],
+                requiredClaims: ['sub', 'exp'],
+              });
+              if (payload.nonce !== activeNonce || typeof payload.sub !== 'string' || !payload.sub)
+                throw new Error('Invalid ID token.');
+              if (saved && payload.sub !== saved.accountId)
+                throw new ModelAuthError(
+                  'That’s a different ChatGPT account. Add it as a new connection instead.',
+                );
+              return {
+                type: 'oauth',
+                access: token.access_token,
+                refresh: token.refresh_token,
+                expires: Date.now() + token.expires_in * 1000,
+                accountId: payload.sub,
+                clientId,
+                idToken: token.id_token,
+                email: emailSchema.parse(payload.email),
+              };
+            } catch (error) {
+              if (
+                error instanceof TokenRejected &&
+                error.code === 'invalid_grant' &&
+                attempt === 0 &&
+                redirect &&
+                !signal.aborted
+              ) {
+                attempt = 1;
+                retainedClientId = clientId;
+                activeState = random();
+                activeNonce = random();
+                activeVerifier = random();
+                claimed = false;
+                granted = nextGrant();
+                redirect(
+                  authorizeUrl({
+                    clientId: retainedClientId,
+                    state: activeState,
+                    nonce: activeNonce,
+                    verifier: activeVerifier,
+                  }),
+                );
+                continue;
+              }
+              throw error;
+            }
+          }
         } catch (error) {
           if (error instanceof ModelAuthError) throw error;
+          const cause =
+            error instanceof TokenRejected && attempt > 0
+              ? Object.assign(error, { attempts: attempt + 1 })
+              : error;
           throw new ModelAuthError(
             signal.aborted
               ? 'ChatGPT sign-in was canceled.'
-              : error instanceof TokenRejected && error.code === 'invalid_grant'
-                ? 'OpenAI didn’t approve this connection. Use a ChatGPT Plus or Pro plan, or add an API key.'
-                : 'ChatGPT sign-in didn’t finish. Try again.',
+              : error instanceof TokenRejected && error.description
+                ? `ChatGPT sign-in was rejected (HTTP ${error.statusCode}${error.code ? `, ${error.code}` : ''}${error.reason ? `, ${error.reason}` : ''}): ${error.description}`
+                : error instanceof TokenRejected && error.code === 'invalid_grant'
+                  ? 'OpenAI didn’t approve this connection. Use a ChatGPT Plus or Pro plan, or add an API key.'
+                  : 'ChatGPT sign-in didn’t finish. Try again.',
             false,
-            { cause: error },
+            { cause },
           );
         }
       })();
@@ -857,7 +1015,7 @@ export function createPiModelBackend(options: { fetch?: typeof fetch } = {}): Mo
       });
       exchange.catch(() => {});
       result.catch(() => {});
-      return { url: url.toString(), state, result, complete };
+      return { url, state, result, complete };
     },
     async connectKey(provider, credential) {
       if (

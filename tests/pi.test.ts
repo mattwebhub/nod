@@ -5502,6 +5502,182 @@ test('ChatGPT sign-in validates callbacks, exchanges PKCE once, verifies the acc
   assert.ok(servers.every((server) => !server.listening));
 });
 
+test('ChatGPT sign-in retries once with the issued client ID after invalid_grant and scrubs token error details', async (t) => {
+  const { createPiModelBackend } = await import('../src/providers/pi/models.ts');
+  const { ModelAuthError } = await import('../src/ports/models.ts');
+  const { Server } = await import('node:http');
+  const originalFetch = globalThis.fetch;
+  const listen = Server.prototype.listen;
+  const servers: import('node:http').Server[] = [];
+  let port = 0;
+  t.mock.method(
+    Server.prototype,
+    'listen',
+    function (this: import('node:http').Server, ...args: unknown[]) {
+      servers.push(this);
+      if (typeof args[0] === 'number' && args[0] === 1455) args[0] = 0;
+      this.once('listening', () => {
+        const address = this.address();
+        if (address && typeof address === 'object') port = address.port;
+      });
+      return Reflect.apply(listen, this, args);
+    },
+  );
+  const issuer = await chatgptIssuer();
+  const grants: URLSearchParams[] = [];
+  let nonce = '';
+  let failAll = false;
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.hostname === '127.0.0.1')
+      return originalFetch(input, {
+        ...init,
+        redirect: 'manual',
+        headers: { connection: 'close' },
+      });
+    if (url.href === 'https://auth.openai.com/.well-known/jwks.json')
+      return Response.json(issuer.keys);
+    assert.equal(url.href, 'https://auth.openai.com/api/accounts/oauth/token');
+    const grant = new URLSearchParams(String(init?.body));
+    grants.push(grant);
+    if (failAll || grants.length === 1) {
+      return Response.json(
+        failAll
+          ? {
+              error: 'invalid_grant',
+              error_reason: 'code_expired',
+              error_description: `Rejected ${grant.get('code')} for ${grant.get('code_verifier')}`,
+            }
+          : { error: 'invalid_grant' },
+        { status: 400, headers: { 'x-request-id': 'req-fixture-123' } },
+      );
+    }
+    return Response.json({
+      access_token: 'fixture-access-token',
+      refresh_token: 'fixture-refresh',
+      id_token: await issuer.idToken({ audience: grant.get('client_id')!, nonce }),
+      expires_in: 3600,
+      scope: 'openid profile email offline_access resource.invoke chatgpt.tokens.use.direct',
+      token_type: 'Bearer',
+    });
+  });
+  const backend = createPiModelBackend();
+  const controller = new AbortController();
+  t.after(() => {
+    controller.abort();
+    for (const server of servers) {
+      server.closeAllConnections();
+      server.close();
+    }
+  });
+
+  const flow = await backend.signIn({ signal: controller.signal, hostId: chatgptHostId });
+  const firstAuth = new URL(flow.url!);
+  assert.equal(firstAuth.searchParams.get('client_id'), 'dynamic_agent_client');
+  assert.equal(firstAuth.searchParams.get('agent_name_hint'), 'Nod');
+
+  const firstCallback = await fetch(
+    `http://127.0.0.1:${port}/auth/callback?state=${flow.state}&code=first-code&client_id=oaiapp_fixture`,
+  );
+  assert.equal(firstCallback.status, 302);
+  assert.equal(firstCallback.headers.get('cache-control'), 'no-store');
+  assert.equal(firstCallback.headers.get('referrer-policy'), 'no-referrer');
+  const retryAuth = new URL(firstCallback.headers.get('location')!);
+  assert.equal(
+    retryAuth.origin + retryAuth.pathname,
+    'https://auth.openai.com/api/accounts/authorize',
+  );
+  assert.equal(retryAuth.searchParams.get('client_id'), 'oaiapp_fixture');
+  assert.equal(retryAuth.searchParams.has('agent_name_hint'), false);
+  assert.equal(retryAuth.searchParams.get('ext_agent_host_id'), `urn:uuid:${chatgptHostId}`);
+  assert.equal(
+    retryAuth.searchParams.get('redirect_uri'),
+    `http://127.0.0.1:${port}/auth/callback`,
+  );
+  assert.notEqual(retryAuth.searchParams.get('state'), flow.state);
+  assert.notEqual(retryAuth.searchParams.get('nonce'), firstAuth.searchParams.get('nonce'));
+  assert.notEqual(
+    retryAuth.searchParams.get('code_challenge'),
+    firstAuth.searchParams.get('code_challenge'),
+  );
+
+  const stale = await fetch(
+    `http://127.0.0.1:${port}/auth/callback?state=${flow.state}&code=stale-code`,
+  );
+  assert.equal(stale.status, 400);
+
+  nonce = retryAuth.searchParams.get('nonce')!;
+  const secondCallback = await fetch(
+    `http://127.0.0.1:${port}/auth/callback?state=${retryAuth.searchParams.get('state')}&code=second-code`,
+  );
+  assert.equal(secondCallback.status, 200);
+  const credential = await flow.result;
+  assert.equal(credential.type, 'oauth');
+  if (credential.type !== 'oauth') throw new Error('Expected OAuth.');
+  assert.equal(credential.clientId, 'oaiapp_fixture');
+  assert.equal(grants.length, 2);
+  assert.equal(grants[0].get('client_id'), 'oaiapp_fixture');
+  assert.equal(grants[0].get('code'), 'first-code');
+  assert.equal(grants[1].get('client_id'), 'oaiapp_fixture');
+  assert.equal(grants[1].get('code'), 'second-code');
+  assert.equal(
+    createHash('sha256').update(grants[1].get('code_verifier')!).digest('base64url'),
+    retryAuth.searchParams.get('code_challenge'),
+  );
+  assert.ok(servers.every((server) => !server.listening));
+
+  failAll = true;
+  grants.length = 0;
+  const bounded = await backend.signIn({ signal: controller.signal, hostId: chatgptHostId });
+  const rejectedResult = assert.rejects(bounded.result, (error: Error) => {
+    assert.ok(error instanceof ModelAuthError);
+    assert.match(error.message, /HTTP 400/);
+    assert.match(error.message, /invalid_grant/);
+    assert.match(error.message, /code_expired/);
+    assert.match(error.message, /\[redacted\]/);
+    assert.doesNotMatch(error.message, /retry-code-2/);
+    assert.doesNotMatch(error.message, new RegExp(grants[1].get('code_verifier')!));
+    const cause = error.cause as {
+      statusCode?: number;
+      code?: string;
+      reason?: string;
+      requestId?: string;
+      attempts?: number;
+    };
+    assert.deepEqual(
+      [cause.statusCode, cause.code, cause.reason, cause.requestId, cause.attempts],
+      [400, 'invalid_grant', 'code_expired', 'req-fixture-123', 2],
+    );
+    return true;
+  });
+  const retry1 = await fetch(
+    `http://127.0.0.1:${port}/auth/callback?state=${bounded.state}&code=retry-code-1&client_id=oaiapp_fixture`,
+  );
+  assert.equal(retry1.status, 302);
+  const retry2Url = new URL(retry1.headers.get('location')!);
+  const retry2 = await fetch(
+    `http://127.0.0.1:${port}/auth/callback?state=${retry2Url.searchParams.get('state')}&code=retry-code-2`,
+  );
+  assert.equal(retry2.status, 400);
+  await rejectedResult;
+  assert.equal(grants.length, 2);
+  assert.ok(servers.every((server) => !server.listening));
+
+  const providerError = await backend.signIn({ signal: controller.signal, hostId: chatgptHostId });
+  const callbackErrorResult = assert.rejects(providerError.result, (error: Error) => {
+    assert.ok(error instanceof ModelAuthError);
+    assert.match(error.message, /invalid_client/);
+    assert.deepEqual(error.cause, { reason: 'callback_error', code: 'invalid_client' });
+    return true;
+  });
+  const errorCallback = await fetch(
+    `http://127.0.0.1:${port}/auth/callback?state=${providerError.state}&error=invalid_client&error_description=fixture-secret`,
+  );
+  assert.equal(errorCallback.status, 400);
+  await callbackErrorResult;
+  assert.ok(servers.every((server) => !server.listening));
+});
+
 test('Pi ChatGPT refresh distinguishes rejected credentials from transient service failures', async (t) => {
   const { createPiModelBackend } = await import('../src/providers/pi/models.ts');
   const { ModelAuthError } = await import('../src/ports/models.ts');
