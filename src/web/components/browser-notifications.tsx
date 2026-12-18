@@ -116,7 +116,9 @@ export function BrowserNotificationSettings({ ownerId }: { ownerId: string }) {
         label="Notifications"
         description={
           !choice.available
-            ? 'Notifications need a supported browser and a secure connection.'
+            ? choice.appleMobileTab
+              ? 'Browsers on iPhone and iPad can’t show notifications for a website in a tab. Nod replies where you write to it, so you can message it from Telegram or WhatsApp instead.'
+              : 'Notifications need a supported browser and a secure connection.'
             : choice.permission === 'denied'
               ? 'Blocked by your browser. Allow notifications for this site in your browser settings.'
               : choice.permission === 'default'

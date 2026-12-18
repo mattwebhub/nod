@@ -8,12 +8,19 @@ const invalidatedChoices = new Set<string>();
 const preferenceKey = (ownerId: string) => `nod.browser-notifications.${ownerId}`;
 const foregroundKey = (ownerId: string) => `nod.browser-notifications.foreground.${ownerId}`;
 
+function appleMobileBrowser() {
+  const { userAgent, maxTouchPoints } = window.navigator;
+  return /iPhone|iPad|iPod/.test(userAgent) || (/Macintosh/.test(userAgent) && maxTouchPoints > 1);
+}
+
 export function browserNotificationStatus(ownerId: string) {
+  const supported = typeof window.Notification === 'function';
   const available =
     !desktopSettingsAvailable() &&
     window.isSecureContext &&
     typeof window.navigator.locks?.request === 'function' &&
-    typeof window.Notification === 'function';
+    supported;
+  const appleMobileTab = !supported && appleMobileBrowser();
   let choice: string | null = null;
   try {
     choice = window.localStorage.getItem(preferenceKey(ownerId));
@@ -22,6 +29,7 @@ export function browserNotificationStatus(ownerId: string) {
   const permission = available ? window.Notification.permission : 'default';
   return {
     available,
+    appleMobileTab,
     permission,
     choice,
     enabled: available && choice === 'enabled' && permission === 'granted',
