@@ -1090,6 +1090,12 @@ button.panel-row-head {
     max-width: calc(100% - 96px);
   }
 }
+@media (max-width: 760px) and (orientation: landscape) {
+  .bot-list {
+    order: 0;
+    flex: 1;
+  }
+}
 @keyframes bot-pop {
   from {
     opacity: 0;
